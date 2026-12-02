@@ -106,8 +106,10 @@ trait HasChippyPRCI {
   // 2. Combine duplicated clock groups (clock groups which physically should be in the same clock domain)
   // 3. Synchronize reset to each clock group
   // 4. Coerce clock groups to use asynchronous reset (if desired)
-  // 5. Clock gate the clock groups corresponding to Tiles (if desired).
-  // 6. Add reset control registers to the tiles (if desired)
+  // 5. Add reset control registers to the tiles (if desired)
+  // 6. Clock gate the clock groups corresponding to Tiles (if desired). The
+  //    gater sits ahead of the reset setter, so a tile's software reset does
+  //    not change its gate.
   // The final clock group here contains physically distinct clock domains, which some PRCI node in a
   // diplomatic IOBinder should drive
   val frequencySpecifier = ClockGroupFrequencySpecifier(
@@ -180,10 +182,10 @@ RTL SIMULATORS, NAMELY VERILATOR.
     := clockGroupCombiner
     := asyncResetCoercer
     := resetSynchronizer
-    := tileClockGater
+    := tileResetSetter
       .map(_.clockNode)
       .getOrElse(ClockGroupEphemeralNode()(ValName("temp")))
-    := tileResetSetter
+    := tileClockGater
       .map(_.clockNode)
       .getOrElse(ClockGroupEphemeralNode()(ValName("temp")))
     := chiptopClockGroupsNode)
