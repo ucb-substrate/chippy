@@ -18,6 +18,14 @@ import freechips.rocketchip.subsystem._
   * which does not support clock gating, deasserting the enable flag will
   * generate the registers, preserving the same memory map and behavior, but
   * will not generate any gaters
+  *
+  * Each tile's enable (1 = running, the reset value) is a register on the bus
+  * clock, reset by the bus reset. It crosses into the tile's ungated clock
+  * through a 3-flop synchronizer, reset by the incoming clock group's reset,
+  * before the gate latch. HasChippyPRCI places this node ahead of the tile
+  * reset setter, so a software tile reset changes neither: a tile can be
+  * gated while held in reset. A gated tile's synchronous resets see no clock,
+  * so open the gate before resetting a tile.
   */
 class TileClockGater(address: BigInt, beatBytes: Int)(implicit
     p: Parameters,
@@ -37,12 +45,21 @@ class TileClockGater(address: BigInt, beatBytes: Int)(implicit
     val nSinks = sinks.size
     val regs = (0 until nSinks).map({ i =>
       val sinkName = sinks(i)._1
-      val reg = withReset(sources(i).reset) {
-        Module(new AsyncResetRegVec(w = 1, init = 1))
-      }
+      val reg = Module(new AsyncResetRegVec(w = 1, init = 1))
       if (sinkName.contains("tile")) {
         println(s"${(address + i * 4).toString(16)}: Tile $sinkName clock gate")
-        sinks(i)._2.clock := ClockGate(sources(i).clock, reg.io.q.asBool)
+        val en = withClockAndReset(
+          sources(i).clock,
+          sources(i).reset.asAsyncReset
+        ) {
+          AsyncResetSynchronizerShiftReg(
+            reg.io.q,
+            sync = 3,
+            init = 1,
+            name = Some(s"${sinkName}_en_sync")
+          )
+        }
+        sinks(i)._2.clock := ClockGate(sources(i).clock, en.asBool)
         sinks(i)._2.reset := sources(i).reset
       } else {
         sinks(i)._2 := sources(i)
