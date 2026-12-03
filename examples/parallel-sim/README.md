@@ -83,7 +83,25 @@ run against `hello`, `hello0` and `hello1` from `examples/software`.
 - A simulator: **Verilator ≥ 5** (default), or **VCS** (`PARSIM_BACKEND=vcs`).
 - `$RISCV` pointing at a [spike](https://github.com/riscv-software-src/riscv-isa-sim) install
   (`$RISCV/include/fesvr`, `$RISCV/lib/libfesvr.*`, `libriscv.*`).
-- The binaries: `make -C examples/software` (needs `riscv64-unknown-elf-gcc`).
+- The binaries: `make -C examples/software`. This needs `riscv64-unknown-elf-gcc` **with
+  [libgloss-htif](https://github.com/ucb-bar/libgloss-htif)** installed into the toolchain (the
+  programs link with `htif_nano.specs`), plus riscv-pk's headers (`riscv-pk/encoding.h`).
+  Chipyard's toolchain has both; the Homebrew `riscv-software-src/riscv` toolchain has neither.
+
+On macOS with Homebrew: `brew install verilator dtc`, then
+`brew tap riscv-software-src/riscv && brew install riscv-isa-sim riscv-gnu-toolchain riscv-pk`,
+and `export RISCV=$(brew --prefix riscv-isa-sim)`.
+
+### Smoke test without libgloss-htif
+
+`software/` has two programs that need only a bare RISC-V GCC: `exit0.riscv` passes and
+`exit3.riscv` fails with exit code 3. Use them to check the sweep works end to end:
+
+```bash
+make -C examples/parallel-sim/software
+PARSIM_BINARIES="$PWD/examples/parallel-sim/software/exit0.riscv" \
+  ./mill examples.parallel-sim.test -z "should sweep"
+```
 
 ### Commands
 
@@ -105,19 +123,51 @@ Environment knobs for the sweep test:
 | `PARSIM_BUILD_JOBS` | cores / 4 | designs compiled at once |
 | `PARSIM_RUN_JOBS` | cores / 2 | simulations run at once |
 | `PARSIM_VERILATOR_JOBS` | 4 | C++ compile jobs per Verilator build |
+| `PARSIM_BINARIES` | hello, hello0, hello1 | comma-separated absolute paths of binaries to run instead |
+| `PARSIM_DESIGNS` | all | comma-separated design names to run |
+| `PARSIM_PLUSARGS` | none | extra plusargs for every simulation, e.g. `+heartbeat=100000` |
 | `PARSIM_FAST` | off | `1` preloads the binary with `+loadmem` instead of loading it over TSI |
+| `PARSIM_OUT_DIR` | see below | directory the sweeps are written under |
 
-Output goes to `examples/parallel-sim/build/sweeps/<timestamp>/`.
+Output goes to `examples/parallel-sim/build/sweeps/<timestamp>/`. GNU make, which Verilator
+uses, can't build in a directory whose path contains a space. So if the checkout's path has
+one, the output goes to `~/.cache/chippy-parallel-sim/sweeps/<timestamp>/` instead, and
+`Sweep.run` rejects an `outDir` that contains whitespace.
+
+## Notes
+
+- **Verilator needs its own `SimTSI`.** chippy's `SimTSI.cc` reads the Verilog `string argv[]`
+  parameter as `char*`, which only VCS passes. Verilator passes `std::string`, so it segfaults in
+  `tsi_init` before the first `$display`. `ProgramSimTSI` builds the argv in C++ instead
+  (`resources/csrc/ProgramSimTSI.cc`), which also lets one compiled simulator run any binary.
+- **The verification layer is off by default** (`SweepOptions.assertions`). It's turned on or off
+  by including `rtl/verification/` and `layers-*.sv` in the build, not by
+  `+define+layer$Verification...`. The scripts this flow is copied from pass those defines in
+  unquoted bash, which expands them to `+define+layer`. With the layer on, the TileLink monitor
+  on testchipip's TSI RAM buffer fires (`'A' channel carries PutPartial type which is
+  unexpected`) as soon as a binary loads. That's an upstream issue to look at separately. The
+  harness's own failure check (`*** FAILED ***` on a nonzero exit) lives in the test driver, so
+  it doesn't depend on the layer.
+- **Verilator gets `--timescale 1ns/10ps`**, matching VCS's `-timescale=1ns/10ps`. Without it the
+  test driver's delays run in a different time unit.
+- **A binary must only load into memory the SoC maps** (DRAM at `0x80000000`, scratchpads).
+  There is no error device, so a load to an unmapped address hangs the simulation instead of
+  failing. Linking with just `-Ttext` can produce such a segment; see `software/link.ld`.
+- `+heartbeat=N` (through `PARSIM_PLUSARGS` or `SweepOptions.plusArgs`) prints the cycle count
+  every N cycles, to check a long run is making progress.
 
 ## Files
 
 - `src/RocketChip.scala`: the `rocket-config` SoC, with `RocketChipConfig` taking a `CacheParams`.
-- `src/SweepHarness.scala`: simulation harness: `SimTop`, a `SimTSI` that loads `program.riscv`,
-  and a test driver that prints the cycle count.
+- `src/SweepHarness.scala`: simulation harness: `SimTop`, `ProgramSimTSI` (loads
+  `program.riscv`), and a test driver that prints the cycle count and checks the exit code.
+- `resources/vsrc/ProgramSimTSI.sv`, `resources/csrc/ProgramSimTSI.cc`: the Verilog and DPI C++
+  for `ProgramSimTSI`.
 - `src/Design.scala`: `CacheParams` and `DesignPoint`.
 - `src/Sweep.scala`: `Sweep.run`, the per-backend build scripts, and the results writers.
 - `src/ExampleSweep.scala`: the four example designs.
 - `test/src/ParallelSimSpec.scala`: the elaboration test and the example sweep.
+- `software/`: smoke-test programs (`exit0`, `exit3`) that need no libgloss-htif.
 
 The sweep code lives here for now because examples build against the published `chippy`
 artifact. Once it settles, the generic parts (`Sweep`, `Backend`, `SweepOptions`) move to

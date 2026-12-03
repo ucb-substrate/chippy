@@ -36,20 +36,44 @@ class ParallelSimSpec extends AnyFunSpec {
       val stamp = LocalDateTime.now.format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
       val backend = sys.env.get("PARSIM_BACKEND") match {
         case Some("vcs") => Backend.Vcs(repoRoot)
-        case _           => Backend.Verilator(jobs = envInt("PARSIM_VERILATOR_JOBS").getOrElse(4))
+        case _           => Backend.Verilator(
+            jobs = envInt("PARSIM_VERILATOR_JOBS").getOrElse(4),
+            dramsim2 = Some(repoRoot / "DRAMSim2")
+          )
       }
-      val defaults = SweepOptions(outDir = buildRoot / "sweeps" / stamp)
+      // GNU make (used by Verilator) cannot build under a path with spaces, so
+      // fall back to ~/.cache when the checkout has one. PARSIM_OUT_DIR overrides.
+      val sweepsDir = sys.env.get("PARSIM_OUT_DIR").filter(_.nonEmpty).map(os.Path(_)).getOrElse {
+        val local = buildRoot / "sweeps"
+        if (local.toString.exists(_.isWhitespace)) os.home / ".cache" / "chippy-parallel-sim" / "sweeps"
+        else local
+      }
+      val defaults = SweepOptions(outDir = sweepsDir / stamp)
       val options = defaults.copy(
         backend = backend,
         buildParallelism = envInt("PARSIM_BUILD_JOBS").getOrElse(defaults.buildParallelism),
         runParallelism = envInt("PARSIM_RUN_JOBS").getOrElse(defaults.runParallelism),
         fast = sys.env.get("PARSIM_FAST").contains("1")
       )
-      val binaries = ExampleSweep.programs.map(p => softwareDir / s"$p.riscv")
+      // PARSIM_BINARIES: comma-separated absolute paths to run instead of the
+      // examples/software hello programs.
+      val binaries = sys.env.get("PARSIM_BINARIES").filter(_.nonEmpty) match {
+        case Some(list) => list.split(",").toSeq.map(_.trim).filter(_.nonEmpty).map(os.Path(_))
+        case None       => ExampleSweep.programs.map(p => softwareDir / s"$p.riscv")
+      }
 
-      val results = Sweep.run(ExampleSweep.designs, binaries, options)
+      // PARSIM_DESIGNS: comma-separated design names to run (default: all).
+      val designs = sys.env.get("PARSIM_DESIGNS").filter(_.nonEmpty) match {
+        case Some(list) =>
+          val names = list.split(",").map(_.trim).toSet
+          ExampleSweep.designs.filter(d => names(d.name))
+        case None => ExampleSweep.designs
+      }
+      val plusArgs = sys.env.get("PARSIM_PLUSARGS").toSeq.flatMap(_.split("\\s+")).filter(_.nonEmpty)
 
-      assert(results.size == ExampleSweep.designs.size * binaries.size)
+      val results = Sweep.run(designs, binaries, options.copy(plusArgs = plusArgs))
+
+      assert(results.size == designs.size * binaries.size)
       assert(os.exists(options.outDir / "results.csv"))
       assert(os.exists(options.outDir / "results.json"))
       val failed = results.filterNot(_.passed)
