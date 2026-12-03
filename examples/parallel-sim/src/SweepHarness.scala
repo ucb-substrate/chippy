@@ -2,7 +2,7 @@ package examples.parallelsim
 
 import chisel3._
 import chisel3.util._
-import chisel3.experimental.{DoubleParam, ExtModule, IntParam, RawParam}
+import chisel3.experimental.{DoubleParam, ExtModule, IntParam}
 import chisel3.experimental.dataview._
 import org.chipsalliance.cde.config.Parameters
 import org.chipsalliance.diplomacy.lazymodule._
@@ -42,6 +42,9 @@ object SweepHarness {
 
   /** Line the test driver prints on success. */
   val successTag = "Test completed successfully."
+
+  /** Line the test driver prints when the program exits with an error. */
+  val failedTag = "*** FAILED ***"
 }
 
 class ClockSourceIO extends Bundle {
@@ -75,23 +78,31 @@ class ClockSourceAtFreqMHz(val freqMHz: Double)
 
 /** Drives reset, prints the cycle count and finishes on success, and aborts
   * after a 1 s (simulated) timeout. Like the `rocket-config` TestDriver, plus
-  * the `cycles` input.
+  * the `cycles` input, and the `exit` input (the TSI exit status), which it
+  * checks itself rather than leaving to a Chisel `assert`: those live in the
+  * verification layer, which a sweep leaves out by default.
   */
 class SweepTestDriver extends ExtModule {
   val success = IO(Input(Bool()))
   val cycles = IO(Input(UInt(64.W)))
+  val exit = IO(Input(UInt(32.W)))
   val reset = IO(Output(Bool()))
   setInline(
     "SweepTestDriver.v",
     s"""module SweepTestDriver(
       | input success,
       | input [63:0] cycles,
+      | input [31:0] exit,
       | output reg reset
       |);
       |`ifdef DEBUG
       | reg [2047:0] fsdbfile = 0;
       |`endif
+      | // +heartbeat=N prints the cycle count every N cycles, to watch a long
+      | // simulation make progress.
+      | reg [63:0] heartbeat = 0;
       | initial begin
+      |   if (!$$value$$plusargs("heartbeat=%d", heartbeat)) heartbeat = 0;
       |`ifdef DEBUG
       |   if ($$value$$plusargs("fsdbfile=%s", fsdbfile)) begin
       |`ifdef FSDB
@@ -121,26 +132,38 @@ class SweepTestDriver extends ExtModule {
       |`endif
       |   $$finish;
       | end
+      | always @(cycles) begin
+      |   if (heartbeat != 0 && cycles != 0 && cycles % heartbeat == 0)
+      |   begin
+      |     $$display("[heartbeat] %0d cycles", cycles);
+      |     $$fflush;
+      |   end
+      | end
+      | always @(exit) begin
+      |   if (exit >= 2) begin
+      |     $$display("${SweepHarness.failedTag} (exit code = %0d)", exit >> 1);
+      |     $$fatal;
+      |   end
+      | end
       |endmodule
     """.stripMargin
   )
 }
 
 /** chippy's `SimTSI`, except the binary is always [[SweepHarness.programFile]]
-  * in the working directory instead of a path fixed at elaboration. It uses
-  * the same Verilog and C++ resources as `edu.berkeley.cs.chippy.SimTSI`.
+  * in the working directory instead of a path fixed at elaboration.
+  *
+  * Its Verilog and DPI C++ (`resources/vsrc/ProgramSimTSI.sv`,
+  * `resources/csrc/ProgramSimTSI.cc`) build fesvr's arguments in C++ rather
+  * than passing a `string` array through DPI. chippy's `SimTSI.cc` reads that
+  * array as `char*`, which only VCS provides; under Verilator it crashes. The
+  * TSI/HTIF C++ itself is chippy's.
+  *
+  * @param fast also pass `+loadmem=program.riscv`, for a `FastRAM` harness
   */
-class ProgramSimTSI(plusArgs: Seq[String] = Seq.empty)
-    extends BlackBox(
-      Map(
-        "argc" -> IntParam(2 + plusArgs.length),
-        "argv" -> RawParam(
-          s"'{${plusArgs.reverse.map(arg => s"\"${arg}\", ").mkString("")}\"${SweepHarness.programFile}\", \"placeholder\"}"
-        )
-      )
-    )
+class ProgramSimTSI(fast: Boolean = false)
+    extends BlackBox(Map("FAST" -> IntParam(if (fast) 1 else 0)))
     with HasBlackBoxResource {
-  override def desiredName = "SimTSI"
 
   val io = IO(new Bundle {
     val clock = Input(Clock())
@@ -149,8 +172,8 @@ class ProgramSimTSI(plusArgs: Seq[String] = Seq.empty)
     val exit = Output(UInt(32.W))
   })
 
-  addResource("/vsrc/SimTSI.sv")
-  addResource("/csrc/SimTSI.cc")
+  addResource("/vsrc/ProgramSimTSI.sv")
+  addResource("/csrc/ProgramSimTSI.cc")
   addResource("/csrc/testchip_htif.cc")
   addResource("/csrc/testchip_htif.h")
   addResource("/csrc/testchip_tsi.cc")
@@ -182,42 +205,41 @@ object SweepHarnessConnections {
     dtm_success
   }
 
-  private def connectTsi(tsi: Option[TSIIO], clock: Clock, reset: Reset, plusArgs: Seq[String]): Bool = {
+  /** Returns the TSI exit status: 0 while running, `code << 1 | 1` on exit. */
+  private def connectTsi(tsi: Option[TSIIO], clock: Clock, reset: Reset, fast: Boolean): UInt = {
     val exit = tsi
       .map { s =>
-        val sim = Module(new ProgramSimTSI(plusArgs))
+        val sim = Module(new ProgramSimTSI(fast))
         sim.io.clock := clock
         sim.io.reset := reset
         sim.io.tsi <> s
         sim.io.exit
       }
       .getOrElse(0.U)
-    val success = exit === 1.U
-    val error = exit >= 2.U
-    assert(!error, "*** FAILED *** (exit code = %d)\n", exit >> 1.U)
-    success
+    exit
   }
 
   /** Connect a `SerialRAM` (or `FastRAM` when `fast`) and [[ProgramSimTSI]]
     * to the serial-TL port. With `fast`, the binary is preloaded with
-    * `+loadmem` instead of being written over TSI. */
+    * `+loadmem` instead of being written over TSI. Returns the TSI exit
+    * status. */
   def connectSerialTLAndBoot(
       serial_tl: DecoupledExternalSyncPhitIO,
       serdesser: TLSerdesser,
       clock: Clock,
       reset: Reset,
       fast: Boolean
-  )(implicit p: Parameters): Bool = {
+  )(implicit p: Parameters): UInt = {
     if (fast) {
       val ram = Module(LazyModule(new FastRAM(serdesser, p(SerialTLKey)(0), chipId = 0)(serdesser.p)).module)
       ram.io.ser.in <> serial_tl.out
       serial_tl.in <> ram.io.ser.out
-      connectTsi(ram.io.tsi.map(_.viewAs[TSIIO]), clock, reset, Seq(s"+loadmem=${SweepHarness.programFile}"))
+      connectTsi(ram.io.tsi.map(_.viewAs[TSIIO]), clock, reset, fast = true)
     } else {
       val ram = Module(LazyModule(new SerialRAM(serdesser, p(SerialTLKey)(0))(serdesser.p)).module)
       ram.io.ser.in <> serial_tl.out
       serial_tl.in <> ram.io.ser.out
-      connectTsi(ram.io.tsi.map(_.viewAs[TSIIO]), clock, reset, Seq.empty)
+      connectTsi(ram.io.tsi.map(_.viewAs[TSIIO]), clock, reset, fast = false)
     }
   }
 }
@@ -229,12 +251,14 @@ class SimTop(fast: Boolean = false)(implicit p: Parameters) extends RawModule {
   harness.io.reset := driver.reset
   driver.success := harness.io.success
   driver.cycles := harness.io.cycles
+  driver.exit := harness.io.exit
 }
 
 class TestHarness(fast: Boolean = false)(implicit p: Parameters) extends RawModule {
   val io = IO(new Bundle {
     val success = Output(Bool())
     val cycles = Output(UInt(64.W))
+    val exit = Output(UInt(32.W))
     val reset = Input(Bool())
   })
 
@@ -257,7 +281,7 @@ class TestHarness(fast: Boolean = false)(implicit p: Parameters) extends RawModu
 
     SweepHarnessConnections.connectUart(chiptop.uart, SweepHarness.digitalFreqMHz)
     val dtm_success = SweepHarnessConnections.connectJtag(chiptop.jtag, digitalClock, io.reset)
-    val tsi_success = SweepHarnessConnections.connectSerialTLAndBoot(
+    val tsi_exit = SweepHarnessConnections.connectSerialTLAndBoot(
       chiptop.serial_tl,
       chiptop_lazy.system.serdessers(0),
       digitalClock,
@@ -265,6 +289,7 @@ class TestHarness(fast: Boolean = false)(implicit p: Parameters) extends RawModu
       fast
     )
 
-    io.success := dtm_success || tsi_success
+    io.exit := tsi_exit
+    io.success := dtm_success || tsi_exit === 1.U
   }
 }
