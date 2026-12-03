@@ -16,8 +16,11 @@ sealed trait Backend {
 object Backend {
 
   /** Verilator 5 (needs `--timing`). `jobs` is the number of C++ compile jobs
-    * per design, on top of the sweep's own design-level parallelism. */
-  case class Verilator(jobs: Int = 4) extends Backend {
+    * per design, on top of the sweep's own design-level parallelism.
+    * `dramsim2` is a DRAMSim2 source checkout (the repo's `DRAMSim2`
+    * submodule). Only `fast` sweeps need it: their `SimDRAM` links against
+    * DRAMSim2, which is compiled into the simulator from these sources. */
+  case class Verilator(jobs: Int = 4, dramsim2: Option[Path] = None) extends Backend {
     def name = "verilator"
   }
 
@@ -40,6 +43,10 @@ object Backend {
   * @param fast               preload the binary with `+loadmem` instead of
   *                           writing it over TSI (much faster boot)
   * @param plusArgs           extra plusargs for every simulation
+  * @param assertions         compile the Chisel verification layer (TileLink
+  *                           monitors and other `assert`s). Off by default:
+  *                           it slows simulation, and testchipip's TSI RAM
+  *                           buffer monitor fires as soon as a binary loads
   */
 case class SweepOptions(
     outDir: Path,
@@ -49,7 +56,8 @@ case class SweepOptions(
     runTimeout: FiniteDuration = 30.minutes,
     buildTimeout: FiniteDuration = 2.hours,
     fast: Boolean = false,
-    plusArgs: Seq[String] = Seq.empty
+    plusArgs: Seq[String] = Seq.empty,
+    assertions: Boolean = false
 ) {
   require(buildParallelism > 0 && runParallelism > 0, "parallelism must be positive")
 }
@@ -125,6 +133,12 @@ object Sweep {
       )
 
     val outDir = options.outDir
+    // Verilator builds with GNU make, which refuses to run in a directory whose
+    // path contains a space; VCS's file lists cannot quote one either.
+    require(
+      !outDir.toString.exists(_.isWhitespace),
+      s"outDir must not contain whitespace (GNU make, used by Verilator, cannot build there): $outDir"
+    )
     os.makeDir.all(outDir)
 
     val buildPool = Executors.newFixedThreadPool(options.buildParallelism)
@@ -198,12 +212,26 @@ object Sweep {
         )
       }
 
-      val sources = SimScripts.sourceFiles(rtlDir)
-      val sourceList = simDir / "sourceFiles.F"
-      os.write.over(sourceList, sources.map(_.toString).mkString("\n"))
-      val incDirs = os.walk(rtlDir).filter(os.isDir) :+ rtlDir
+      val sources = SimScripts.sourceFiles(rtlDir, options.assertions)
+      // The build script only uses paths relative to simDir, so the sweep
+      // works from a checkout whose path contains spaces (simulator file
+      // lists and CFLAGS cannot quote them).
+      val rel = (p: Path) => p.relativeTo(simDir).toString
+      // Verilator links SimDRAM (fast mode only) against DRAMSim2 compiled
+      // from source; VCS links a prebuilt libdramsim instead.
+      val dramsimSources = options.backend match {
+        case Backend.Verilator(_, dramsim2) if options.fast =>
+          val dir = dramsim2.getOrElse(
+            throw new IllegalArgumentException("a fast Verilator sweep needs Backend.Verilator(dramsim2 = Some(<DRAMSim2 checkout>))")
+          )
+          os.symlink(simDir / "DRAMSim2", dir)
+          os.list(dir).filter(p => p.ext == "cpp" && p.last != "TraceBasedSim.cpp").map(p => s"DRAMSim2/${p.last}")
+        case _ => Nil
+      }
+      os.write.over(simDir / "sourceFiles.F", (sources.map(rel) ++ dramsimSources).mkString("\n"))
+      val incDirs = (os.walk(rtlDir).filter(os.isDir) :+ rtlDir).map(rel)
       val script = simDir / "build.sh"
-      SimScripts.writeBuildScript(script, options.backend, sourceList, incDirs)
+      SimScripts.writeBuildScript(script, options.backend, simDir, incDirs ++ (if (dramsimSources.nonEmpty) Seq("DRAMSim2") else Nil))
 
       log(s"[${design.name}] compiling with ${options.backend.name}")
       val res = os
@@ -266,6 +294,11 @@ object Sweep {
           None
       }
     val wallSeconds = (System.nanoTime() - start) / 1e9
+    exitCode.filter(_ != 0).foreach { code =>
+      // 129-159: killed by a signal (e.g. 139 = SIGSEGV)
+      val signal = if (code > 128 && code < 160) s" (signal ${code - 128})" else ""
+      os.write.append(simLog, s"\nsweep: simulator exited with code $code$signal\n")
+    }
 
     val timedOut = exitCode.isEmpty || wallSeconds >= options.runTimeout.toSeconds
     val (status, cycles) = exitCode match {
@@ -281,7 +314,7 @@ object Sweep {
           .flatten
         val ok = code == 0 &&
           text.contains(SweepHarness.successTag) &&
-          !text.contains("*** FAILED ***")
+          !text.contains(SweepHarness.failedTag)
         if (ok) (RunStatus.Passed, cycles) else (RunStatus.Failed, None)
     }
     log(
@@ -373,18 +406,45 @@ object Sweep {
 
 /** Build scripts and run arguments for each backend. The scripts are the
   * ones the `sky130-chip` (Verilator) and `rocket-config` (VCS) examples use,
-  * split so that compiling and running are separate steps. */
+  * split so that compiling and running are separate steps.
+  *
+  * The verification layer is controlled by which files are compiled (see
+  * [[sourceFiles]]), not by defines. The original scripts pass `+define+layer$Verification$Assert$Temporal` inside
+  * an unquoted bash string, so bash expands it to `+define+layer` and the
+  * defines have no effect; they are left out here. With the layer compiled
+  * in, the TileLink monitor on testchipip's TSI RAM buffer fires ("'A'
+  * channel carries PutPartial type which is unexpected") as soon as the
+  * binary loads, which is an upstream issue rather than anything specific to
+  * a sweep. */
 object SimScripts {
 
+  /** Source files of an elaborated design. Without `assertions`, the
+    * verification layer (`verification/`, bound in by `layers-*.sv`) is left
+    * out, which disables it. */
   def sourceFiles(
       sourceDir: Path,
+      assertions: Boolean,
       extensions: Seq[String] = Seq(".v", ".sv", ".cc", ".vams")
   ): Seq[Path] =
-    os.walk(sourceDir).filter(os.isFile).filter(p => extensions.exists(p.last.endsWith))
+    os.walk(sourceDir)
+      .filter(os.isFile)
+      .filter(p => extensions.exists(p.last.endsWith))
+      .filter { p =>
+        val rel = p.relativeTo(sourceDir)
+        assertions || !(rel.segments.headOption.contains("verification") || p.last.startsWith("layers-"))
+      }
 
-  def writeBuildScript(path: Path, backend: Backend, sourceList: Path, incDirs: Seq[Path]): Unit = {
+  /** Write the script that compiles a design's simulator to `simDir/simulation`.
+    *
+    * @param incDirs include directories, relative to `simDir`. The simulators
+    *                compile their C++ from a subdirectory of `simDir`, so each
+    *                is passed to the C++ compiler relative to both.
+    */
+  def writeBuildScript(path: Path, backend: Backend, simDir: Path, incDirs: Seq[String]): Unit = {
+    val cIncludes = incDirs.flatMap(d => Seq(s" -I$d", s" -I../$d")).mkString("")
+    val sourceList = "sourceFiles.F"
     val body = backend match {
-      case Backend.Verilator(jobs) =>
+      case Backend.Verilator(jobs, _) =>
         s"""verilator \\
            |  --cc \\
            |  --exe \\
@@ -396,21 +456,22 @@ object SimScripts {
            |  --Mdir verilated-sources \\
            |  --assert \\
            |  --timing \\
+           |  --timescale 1ns/10ps \\
            |  --max-num-width 1048576 \\${incDirs.map(d => s"\n  +incdir+$d \\").mkString("")}
            |  --vpi \\
-           |  +define+layer$$Verification$$Assert$$Temporal \\
-           |  +define+layer$$Verification$$Assume$$Temporal \\
-           |  +define+layer$$Verification$$Cover$$Temporal \\
            |  +define+VERILATOR \\
            |  -Wno-fatal \\
-           |  -CFLAGS "$$CXXFLAGS -O3 -DVERILATOR -I$$RISCV/include${incDirs.map(d => s" -I$d").mkString("")}" \\
+           |  -CFLAGS "$$CXXFLAGS -O3 -DVERILATOR -I$$RISCV/include$cIncludes" \\
            |  -LDFLAGS "$$LDFLAGS -L$$RISCV/lib -Wl,-rpath,$$RISCV/lib -lriscv -lfesvr" \\
            |  -F ${sourceList}
            |""".stripMargin
       case Backend.Vcs(repoRoot) =>
+        // Link DRAMSim2 into simDir so its headers have a relative path too.
+        os.remove(simDir / "DRAMSim2", checkExists = false)
+        os.symlink(simDir / "DRAMSim2", repoRoot / "DRAMSim2")
         s"""vcs \\
            |  -full64 \\
-           |  -CFLAGS "$$CXXFLAGS -O3 -std=c++17 -I$$RISCV/include -I${repoRoot / "DRAMSim2"}${incDirs.map(d => s" -I$d").mkString("")}" \\
+           |  -CFLAGS "$$CXXFLAGS -O3 -std=c++17 -I$$RISCV/include -IDRAMSim2 -I../DRAMSim2$cIncludes" \\
            |  -LDFLAGS "$$LDFLAGS -L$$RISCV/lib -Wl,-rpath,$$RISCV/lib" \\
            |  -lriscv -lfesvr -ldramsim \\
            |  -notice -line +lint=all,noVCDE,noONGS,noUI -error=PCWM-L -error=noZMMCM \\
@@ -418,9 +479,6 @@ object SimScripts {
            |  -f ${sourceList} -sverilog +systemverilogext+.sv+.svi+.svh+.svt -assert svaext +libext+.sv +v2k +verilog2001ext+.v95+.vt+.vp +libext+.v \\
            |  -debug_pp \\
            |  -top SimTop \\${incDirs.map(d => s"\n  +incdir+$d \\").mkString("")}
-           |  +define+layer$$Verification$$Assert$$Temporal \\
-           |  +define+layer$$Verification$$Assume$$Temporal \\
-           |  +define+layer$$Verification$$Cover$$Temporal \\
            |  +define+VCS +define+FSDB +define+RANDOMIZE_MEM_INIT +define+RANDOMIZE_REG_INIT +define+RANDOMIZE_GARBAGE_ASSIGN +define+RANDOMIZE_INVALID_ASSIGN \\
            |  -o simulation -Mdir=vcs-sources
            |""".stripMargin
@@ -433,7 +491,7 @@ object SimScripts {
   def runArgs(backend: Backend, fast: Boolean): Seq[String] = {
     val loadmem = if (fast) Seq(s"+loadmem=${SweepHarness.programFile}") else Nil
     backend match {
-      case Backend.Verilator(_) => loadmem
+      case Backend.Verilator(_, _) => loadmem
       case Backend.Vcs(repoRoot) =>
         Seq(
           "+permissive",
