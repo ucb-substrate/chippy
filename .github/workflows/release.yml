@@ -45,6 +45,10 @@ jobs:
        startsWith(github.event.workflow_run.head_commit.message, 'chore(main): release')) ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # The Sonatype and PGP secrets live in this environment, not at the repository level,
+    # so only this job can read them, and only from the branches the environment allows.
+    # Environment secrets are empty in any job that does not name its environment here.
+    environment: release
     permissions:
       contents: read
     steps:
